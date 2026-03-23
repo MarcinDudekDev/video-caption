@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+autoresearch_results/
+ocr_vision
+*.wav
+*.mp4
+*.jpg
+*.json
+!package.json
+.DS_Store
