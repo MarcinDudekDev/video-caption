@@ -128,8 +128,9 @@ swiftc -O -o ocr_vision ocr_vision.swift -framework Vision -framework AppKit
 ```
 --fps N            Frame extraction rate (default: 2.0)
 --resolution WxH   Frame resolution (default: 1280:-1)
---vision-model M   Ollama vision model (default: qwen3-vl:4b)
+--vision-model M   Vision model (default: qwen3-vl:4b)
 --whisper-model M  Whisper model (default: mlx-community/whisper-large-v3-turbo)
+--engine E         Inference engine: ollama or mlx (default: ollama)
 --prompt P         Vision prompt
 --batch N          Frames per vision batch (default: 4)
 --skip-audio       Skip Whisper transcription
@@ -139,11 +140,31 @@ swiftc -O -o ocr_vision ocr_vision.swift -framework Vision -framework AppKit
 --output PATH      Output JSON path
 ```
 
+## MLX Backend (Apple Silicon)
+
+An alternative `--engine mlx` backend uses mlx-vlm for native Apple Silicon inference. Same speed as Ollama (~9s/frame) but produces much cleaner output - no thinking overhead, all 300 tokens go to actual content.
+
+```bash
+# Install mlx-vlm
+pip install mlx-vlm
+
+# Use MLX backend
+python3 caption.py video.mp4 --engine mlx --serve
+```
+
+The MLX backend auto-downloads `lmstudio-community/Qwen3-VL-4B-Instruct-MLX-4bit` (~3.3 GB). Only single-turn (one frame at a time) works - multi-turn has a known mlx-vlm bug with image token placement.
+
+| | Ollama | MLX |
+|---|---|---|
+| Speed | ~8.4s/frame | ~9.1s/frame |
+| Output quality | Thinking preamble wastes tokens | Clean structured content |
+| Useful content (300 tok) | ~150 chars | ~1000 chars |
+| Setup | `brew install ollama` | `pip install mlx-vlm` |
+
 ## Future Experiment Ideas
 
 These haven't been tested yet - PRs welcome if you find improvements:
 
-- **MLX backend instead of Ollama** - [MLX is reportedly 2-3x faster](https://insiderllm.com/guides/qwen35-mac-mlx-vs-ollama/) on Apple Silicon. The `mlx-community/Qwen3-VL-4B-Instruct-3bit` model exists but the vision API needs work.
 - **Qwen3-VL MoE variant** (30B-A3B) - 30B total parameters but only 3B active. Could match 8B quality at 4B speed.
 - **Different video types** - all 56 experiments used software screenshots. Coding tutorials, presentations, outdoor footage, and live UI demos may respond differently to audio context.
 - **Per-frame prompt selection** - use a classifier to detect frame type (screenshot, person talking, code, chart) and pick the optimal prompt for each.

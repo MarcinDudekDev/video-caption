@@ -194,14 +194,16 @@ def analyze_frames_ollama(frames: list[dict], prompt: str, model: str = "moondre
     return results
 
 
-def analyze_frames_mlx(frames: list[dict], prompt: str, model: str = "mlx-community/Qwen2.5-VL-7B-Instruct-4bit", batch_size: int = 4) -> list[dict]:
-    """Analyze frames with mlx-vlm vision model. Sends batches for temporal context."""
+def analyze_frames_mlx(frames: list[dict], prompt: str, model: str = "lmstudio-community/Qwen3-VL-4B-Instruct-MLX-4bit", batch_size: int = 4, audio_segments: list[dict] = None) -> list[dict]:
+    """Analyze frames with mlx-vlm vision model. Single-turn per frame (no thinking overhead)."""
     from mlx_vlm import load, generate
-    from mlx_vlm.utils import load_image
+    from mlx_vlm.prompt_utils import apply_chat_template
+    from mlx_vlm.utils import load_config
 
     print(f"  Loading vision model {model}...")
     t0 = time.time()
     vlm_model, vlm_processor = load(model)
+    config = load_config(model)
     print(f"  Model loaded in {time.time() - t0:.1f}s")
 
     results = []
@@ -213,24 +215,27 @@ def analyze_frames_mlx(frames: list[dict], prompt: str, model: str = "mlx-commun
         ts_start = batch[0]["timestamp"]
         ts_end = batch[-1]["timestamp"]
 
-        full_prompt = prompt
+        speech = _get_speech_context(ts_start, audio_segments) if audio_segments else ""
 
-        images = [load_image(p) for p in batch_paths]
+        # One frame at a time (single-turn = image tokens work correctly)
+        descriptions = []
+        for fp in batch_paths:
+            full_prompt = prompt
+            if speech:
+                full_prompt = f'The speaker is saying: "{speech[:300]}"\n\n{full_prompt}'
 
-        print(f"  Analyzing frames {i+1}-{min(i+batch_size, total)}/{total} ({ts_start:.1f}s-{ts_end:.1f}s)...")
-        t1 = time.time()
-        # Pass prompt + images directly to generate() - it handles template formatting
-        output = generate(
-            vlm_model, vlm_processor,
-            full_prompt,
-            images,
-            max_tokens=512,
-            verbose=False,
-        )
-        elapsed = time.time() - t1
-        text = output.text if hasattr(output, 'text') else str(output)
-        text = text.strip()
-        print(f"    Done in {elapsed:.1f}s")
+            formatted = apply_chat_template(vlm_processor, config, full_prompt, num_images=1)
+
+            print(f"  Analyzing frame {i + len(descriptions) + 1}/{total} ({batch[len(descriptions)]['timestamp']:.1f}s)...")
+            t1 = time.time()
+            output = generate(vlm_model, vlm_processor, formatted, [fp], max_tokens=300, verbose=False)
+            elapsed = time.time() - t1
+            text = output.text if hasattr(output, 'text') else str(output)
+            text = text.strip()
+            descriptions.append(text)
+            print(f"    Done in {elapsed:.1f}s")
+
+        combined = " | ".join(descriptions) if len(descriptions) > 1 else descriptions[0]
 
         results.append({
             "frame_start": i,
@@ -238,19 +243,20 @@ def analyze_frames_mlx(frames: list[dict], prompt: str, model: str = "mlx-commun
             "timestamp_start": ts_start,
             "timestamp_end": ts_end,
             "frame_paths": batch_paths,
-            "description": text,
+            "description": combined,
         })
 
     return results
 
 
-def analyze_frames(frames: list[dict], prompt: str, model: str = "qwen3-vl:4b", batch_size: int = 4, audio_segments: list[dict] = None) -> list[dict]:
-    """Route to appropriate backend based on model name."""
-    if model.startswith("ollama:") or "/" not in model:
-        ollama_model = model.replace("ollama:", "")
-        return analyze_frames_ollama(frames, prompt, model=ollama_model, batch_size=batch_size, audio_segments=audio_segments)
+def analyze_frames(frames: list[dict], prompt: str, model: str = "qwen3-vl:4b", batch_size: int = 4, audio_segments: list[dict] = None, engine: str = "ollama") -> list[dict]:
+    """Route to appropriate backend based on engine flag."""
+    if engine == "mlx":
+        mlx_model = model if "/" in model else "lmstudio-community/Qwen3-VL-4B-Instruct-MLX-4bit"
+        return analyze_frames_mlx(frames, prompt, model=mlx_model, batch_size=batch_size, audio_segments=audio_segments)
     else:
-        return analyze_frames_mlx(frames, prompt, model=model, batch_size=batch_size)
+        ollama_model = model.replace("ollama:", "") if model.startswith("ollama:") else model
+        return analyze_frames_ollama(frames, prompt, model=ollama_model, batch_size=batch_size, audio_segments=audio_segments)
 
 
 # ---------------------------------------------------------------------------
@@ -358,6 +364,8 @@ def main():
     parser.add_argument("--work-dir", default=None, help="Working directory for temp files")
     parser.add_argument("--skip-audio", action="store_true", help="Skip audio transcription")
     parser.add_argument("--skip-vision", action="store_true", help="Skip vision analysis")
+    parser.add_argument("--engine", choices=["ollama", "mlx"], default="ollama",
+                        help="Inference engine (default: ollama, mlx = ~8x more content per token)")
     parser.add_argument("--serve", action="store_true", help="Start web viewer after processing")
     parser.add_argument("--port", type=int, default=8400, help="Web viewer port (default: 8400)")
 
@@ -427,7 +435,7 @@ def main():
     vision_results = []
     if not args.skip_vision:
         print(f"[4/4] Analyzing frames with vision model...")
-        vision_results = analyze_frames(frames, args.prompt, model=args.vision_model, batch_size=args.batch, audio_segments=audio_segments)
+        vision_results = analyze_frames(frames, args.prompt, model=args.vision_model, batch_size=args.batch, audio_segments=audio_segments, engine=args.engine)
         print(f"  Got {len(vision_results)} descriptions")
     else:
         print("[4/4] Skipping vision analysis")
