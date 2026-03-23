@@ -139,6 +139,25 @@ swiftc -O -o ocr_vision ocr_vision.swift -framework Vision -framework AppKit
 --output PATH      Output JSON path
 ```
 
+## Future Experiment Ideas
+
+These haven't been tested yet - PRs welcome if you find improvements:
+
+- **MLX backend instead of Ollama** - [MLX is reportedly 2-3x faster](https://insiderllm.com/guides/qwen35-mac-mlx-vs-ollama/) on Apple Silicon. The `mlx-community/Qwen3-VL-4B-Instruct-3bit` model exists but the vision API needs work.
+- **Qwen3-VL MoE variant** (30B-A3B) - 30B total parameters but only 3B active. Could match 8B quality at 4B speed.
+- **Different video types** - all 56 experiments used software screenshots. Coding tutorials, presentations, outdoor footage, and live UI demos may respond differently to audio context.
+- **Per-frame prompt selection** - use a classifier to detect frame type (screenshot, person talking, code, chart) and pick the optimal prompt for each.
+- **Whisper window tuning** - current 10s speech window may be too wide or narrow for different content types.
+- **Non-English content** - Whisper handles multilingual audio, but Qwen3-VL's OCR accuracy in non-Latin scripts is untested.
+- **Streaming/real-time mode** - current pipeline is batch-only (~10.5s/frame). Could a smaller model hit real-time?
+- **SmolVLM at 2.2B** - [HuggingFace's SmolVLM2](https://huggingface.co/HuggingFaceTB/SmolVLM2-2.2B-Instruct) uses ~2GB VRAM. Speed vs accuracy trade-off unexplored.
+
+## Blog Post
+
+Detailed write-up with all findings, methodology, and analysis:
+
+**[I Ran 56 Experiments to Find the Best Way to Make AI Watch Videos](https://marcindudek.dev/blog/56-experiments-ai-video-captioning)**
+
 ## License
 
 MIT
