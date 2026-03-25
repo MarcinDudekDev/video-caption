@@ -251,12 +251,143 @@ def analyze_frames_mlx(frames: list[dict], prompt: str, model: str = "lmstudio-c
 
 def analyze_frames(frames: list[dict], prompt: str, model: str = "qwen3-vl:4b", batch_size: int = 4, audio_segments: list[dict] = None, engine: str = "ollama") -> list[dict]:
     """Route to appropriate backend based on engine flag."""
-    if engine == "mlx":
+    if engine == "fast":
+        fast_model = model if "/" in model else "mlx-community/Qwen2-VL-2B-Instruct-4bit"
+        return analyze_frames_mlx(frames, prompt, model=fast_model, batch_size=batch_size, audio_segments=audio_segments)
+    elif engine == "mlx":
         mlx_model = model if "/" in model else "lmstudio-community/Qwen3-VL-4B-Instruct-MLX-4bit"
         return analyze_frames_mlx(frames, prompt, model=mlx_model, batch_size=batch_size, audio_segments=audio_segments)
     else:
         ollama_model = model.replace("ollama:", "") if model.startswith("ollama:") else model
         return analyze_frames_ollama(frames, prompt, model=ollama_model, batch_size=batch_size, audio_segments=audio_segments)
+
+
+# ---------------------------------------------------------------------------
+# AutoGaze frame filtering — pre-filter with 3M param patch selector
+# ---------------------------------------------------------------------------
+
+def autogaze_filter_frames(frames: list[dict], similarity_threshold: float = 0.6, min_patches: int = 3, task_loss: float = 0.7, gaze_batch: int = 16) -> tuple[list[dict], dict]:
+    """Use AutoGaze to select informative + novel frames, skipping static/redundant ones.
+
+    Returns:
+        selected_frames: filtered list of frames worth sending to VLM
+        stats: dict with filtering statistics
+    """
+    import numpy as np
+    from PIL import Image
+
+    # Lazy load
+    sys.path.insert(0, os.path.expanduser("~/Projects/autogaze-mlx"))
+    from autogaze_mlx.model import AutoGaze
+    from autogaze_mlx.processor import AutoGazeProcessor
+    import mlx.core as mx
+
+    print("  Loading AutoGaze model (3M params, ~12MB)...")
+    t0 = time.time()
+    model = AutoGaze.from_pretrained("nvidia/AutoGaze")
+    processor = AutoGazeProcessor(size=224)
+    print(f"  AutoGaze loaded in {time.time() - t0:.1f}s")
+
+    total = len(frames)
+    patch_counts = []
+    patch_sets = []
+
+    # Batch-load frames as numpy arrays for speed (avoid per-frame PIL overhead)
+    print(f"  Scoring {total} frames with AutoGaze...")
+    t0 = time.time()
+
+    # Pre-load all frame paths for batch processing
+    all_paths = [f["path"] for f in frames]
+
+    for batch_start in range(0, total, gaze_batch):
+        batch_end = min(batch_start + gaze_batch, total)
+        batch_paths = all_paths[batch_start:batch_end]
+        batch_size = len(batch_paths)
+
+        # Fast batch load: use numpy directly, resize via PIL (minimal overhead)
+        np_frames = np.empty((batch_size, 224, 224, 3), dtype=np.float32)
+        for j, fp in enumerate(batch_paths):
+            img = Image.open(fp)
+            if img.size != (224, 224):
+                img = img.resize((224, 224), Image.BILINEAR)  # BILINEAR faster than BICUBIC
+            np_frames[j] = np.asarray(img, dtype=np.float32)
+        # Rescale to [-1, 1]
+        np_frames = np_frames / 127.5 - 1.0
+        video = mx.array(np_frames)[None]  # (1, batch, 224, 224, 3)
+
+        # Run AutoGaze
+        result = model(video, gazing_ratio=0.75, task_loss_requirement=task_loss)
+        mx.eval(result["gazing_pos"], result["if_padded_gazing"], result["num_gazing_each_frame"])
+
+        pos = result["gazing_pos"][0]
+        padded = result["if_padded_gazing"][0]
+        frame_counts = result["num_gazing_each_frame"]
+
+        offset = 0
+        for i in range(batch_size):
+            count = frame_counts[i].item()
+            frame_pos = pos[offset:offset + count]
+            frame_pad = padded[offset:offset + count]
+
+            # Extract non-padded patch indices (vectorized)
+            pos_np = np.array(frame_pos.tolist())
+            pad_np = np.array(frame_pad.tolist())
+            real_mask = ~pad_np
+            real_patches = frozenset((pos_np[real_mask] - i * model.num_vision_tokens).tolist()) if real_mask.any() else frozenset()
+
+            patch_counts.append(len(real_patches))
+            patch_sets.append(real_patches)
+            offset += count
+
+        # Progress every 10%
+        pct = (batch_end / total) * 100
+        if batch_start == 0 or pct % 10 < (gaze_batch / total * 100):
+            elapsed = time.time() - t0
+            fps_now = batch_end / elapsed if elapsed > 0 else 0
+            eta = (total - batch_end) / fps_now if fps_now > 0 else 0
+            print(f"    {batch_end}/{total} ({pct:.0f}%) — {fps_now:.1f} fps, ETA {eta:.0f}s")
+
+    gaze_time = time.time() - t0
+    gaze_fps = total / gaze_time
+
+    # Frame selection: keep frames that are informative AND different from previous
+    selected = []
+    prev_patches = frozenset()
+    for i, frame in enumerate(frames):
+        n_patches = patch_counts[i]
+        curr_patches = patch_sets[i]
+
+        # Skip frames with too few informative patches
+        if n_patches < min_patches:
+            continue
+
+        # Scene change detection: Jaccard similarity with previous selected frame
+        if prev_patches:
+            intersection = len(curr_patches & prev_patches)
+            union = len(curr_patches | prev_patches)
+            similarity = intersection / union if union > 0 else 1.0
+            if similarity > similarity_threshold:
+                continue
+
+        selected.append(frame)
+        prev_patches = curr_patches
+
+    # Always include first and last frame
+    if frames and (not selected or selected[0] != frames[0]):
+        selected.insert(0, frames[0])
+    if frames and len(frames) > 1 and (not selected or selected[-1] != frames[-1]):
+        selected.append(frames[-1])
+
+    stats = {
+        "total_frames": total,
+        "selected_frames": len(selected),
+        "reduction_pct": (1 - len(selected) / total) * 100 if total > 0 else 0,
+        "avg_patches": sum(patch_counts) / len(patch_counts) if patch_counts else 0,
+        "gaze_time_sec": gaze_time,
+        "gaze_fps": gaze_fps,
+    }
+
+    return selected, stats
 
 
 # ---------------------------------------------------------------------------
@@ -364,8 +495,20 @@ def main():
     parser.add_argument("--work-dir", default=None, help="Working directory for temp files")
     parser.add_argument("--skip-audio", action="store_true", help="Skip audio transcription")
     parser.add_argument("--skip-vision", action="store_true", help="Skip vision analysis")
-    parser.add_argument("--engine", choices=["ollama", "mlx"], default="ollama",
-                        help="Inference engine (default: ollama, mlx = ~8x more content per token)")
+    parser.add_argument("--engine", choices=["ollama", "mlx", "fast"], default="mlx",
+                        help="Inference engine: mlx=Qwen3-VL-4B (~8s/frame, most detailed), "
+                             "fast=Qwen2-VL-2B (~5s/frame, good quality), ollama=Ollama API")
+    parser.add_argument("--autogaze", action="store_true", default=True,
+                        help="Use AutoGaze to pre-filter frames (default: on)")
+    parser.add_argument("--no-autogaze", dest="autogaze", action="store_false",
+                        help="Disable AutoGaze pre-filtering")
+    parser.add_argument("--gaze-similarity", type=float, default=0.4,
+                        help="AutoGaze Jaccard similarity threshold for dedup (0-1, lower=more aggressive, default: 0.4)")
+    parser.add_argument("--gaze-min-patches", type=int, default=3,
+                        help="Min informative patches to keep a frame (default: 3)")
+    parser.add_argument("--budget", type=float, default=None,
+                        help="Target processing time as multiplier of video duration (e.g., 1.0=realtime, 2.0=2x slower). "
+                             "AutoGaze will select only the top N most novel frames to fit the budget.")
     parser.add_argument("--serve", action="store_true", help="Start web viewer after processing")
     parser.add_argument("--port", type=int, default=8400, help="Web viewer port (default: 8400)")
 
@@ -408,45 +551,101 @@ def main():
     print(f"  Work dir: {work_dir}")
     print()
 
+    steps = 5 if args.autogaze else 4
+    step = 0
+
     # 1. Get video info
-    print("[1/4] Getting video info...")
+    step += 1
+    print(f"[{step}/{steps}] Getting video info...")
     video_info = get_video_info(video_path)
     print(f"  {video_info['width']}x{video_info['height']} @ {video_info['fps']:.1f}fps, {video_info['duration']:.1f}s")
     print()
 
     # 2. Extract frames
-    print(f"[2/4] Extracting frames at {args.fps} fps, {args.resolution}...")
+    step += 1
+    print(f"[{step}/{steps}] Extracting frames at {args.fps} fps, {args.resolution}...")
     frames = extract_frames(video_path, frames_dir, fps=args.fps, resolution=args.resolution)
     print(f"  Extracted {len(frames)} frames")
     print()
 
-    # 3. Transcribe audio
+    # 3. AutoGaze pre-filter (optional but default-on)
+    gaze_stats = None
+    if args.autogaze and not args.skip_vision:
+        step += 1
+        print(f"[{step}/{steps}] AutoGaze pre-filtering...")
+        frames, gaze_stats = autogaze_filter_frames(
+            frames,
+            similarity_threshold=args.gaze_similarity,
+            min_patches=args.gaze_min_patches,
+        )
+        print(f"  Selected {gaze_stats['selected_frames']}/{gaze_stats['total_frames']} frames "
+              f"({gaze_stats['reduction_pct']:.0f}% reduction)")
+        print(f"  AutoGaze speed: {gaze_stats['gaze_fps']:.0f} frames/sec "
+              f"({gaze_stats['gaze_time_sec']:.1f}s total)")
+
+        # Budget-aware frame capping
+        dur = video_info["duration"]
+        if args.budget and dur > 0:
+            budget_sec = dur * args.budget
+            vlm_budget = budget_sec - gaze_stats['gaze_time_sec']
+            vlm_per_frame = 5 if args.engine == "fast" else 8  # Qwen2-VL-2B ~5s, Qwen3-VL-4B ~8s
+            max_vlm_frames = max(2, int(vlm_budget / vlm_per_frame))
+            if len(frames) > max_vlm_frames:
+                # Evenly space from the selected frames
+                step = len(frames) / max_vlm_frames
+                capped = [frames[int(i * step)] for i in range(max_vlm_frames)]
+                # Ensure first and last are included
+                if capped[0] != frames[0]:
+                    capped[0] = frames[0]
+                if capped[-1] != frames[-1]:
+                    capped[-1] = frames[-1]
+                frames = capped
+                print(f"  Budget {args.budget}x: capped to {len(frames)} frames "
+                      f"(~{len(frames) * vlm_per_frame}s VLM, total ~{gaze_stats['gaze_time_sec'] + len(frames) * vlm_per_frame:.0f}s "
+                      f"for {dur:.0f}s video)")
+            gaze_stats["budget_capped_to"] = len(frames)
+
+        vlm_sec = 5 if args.engine == "fast" else 8
+        vlm_estimate = len(frames) * vlm_sec
+        ratio = dur / (gaze_stats['gaze_time_sec'] + vlm_estimate) if dur > 0 else 0
+        print(f"  Estimated: ~{vlm_estimate:.0f}s VLM ({args.engine}) + ~{gaze_stats['gaze_time_sec']:.0f}s gaze = {ratio:.2f}x realtime")
+        print()
+
+    # 4. Transcribe audio
+    step += 1
     audio_segments = []
     if not args.skip_audio and video_info["has_audio"]:
-        print("[3/4] Transcribing audio...")
+        print(f"[{step}/{steps}] Transcribing audio...")
         extract_audio(video_path, audio_path)
         audio_segments = transcribe_audio(audio_path, model=args.whisper_model)
         print(f"  Got {len(audio_segments)} segments")
     else:
-        print("[3/4] Skipping audio" + (" (no audio track)" if not video_info["has_audio"] else ""))
+        print(f"[{step}/{steps}] Skipping audio" + (" (no audio track)" if not video_info["has_audio"] else ""))
     print()
 
-    # 4. Vision analysis
+    # 5. Vision analysis (on filtered frames)
+    step += 1
     vision_results = []
     if not args.skip_vision:
-        print(f"[4/4] Analyzing frames with vision model...")
+        print(f"[{step}/{steps}] Analyzing {len(frames)} frames with vision model...")
         vision_results = analyze_frames(frames, args.prompt, model=args.vision_model, batch_size=args.batch, audio_segments=audio_segments, engine=args.engine)
         print(f"  Got {len(vision_results)} descriptions")
     else:
-        print("[4/4] Skipping vision analysis")
+        print(f"[{step}/{steps}] Skipping vision analysis")
     print()
 
-    # 5. Merge and save
+    # Merge and save
     print("Merging streams...")
     merged = merge_streams(vision_results, audio_segments, frames=frames, batch_size=args.batch)
+
+    # Include gaze stats in output
+    if gaze_stats:
+        video_info["autogaze"] = gaze_stats
     save_results(merged, output_path, video_info)
 
     print(f"\nDone! {len(merged)} segments written to {output_path}")
+    if gaze_stats:
+        print(f"  AutoGaze saved ~{gaze_stats['reduction_pct']:.0f}% of VLM calls")
 
     if args.serve:
         print(f"\nStarting web viewer on port {args.port}...")
