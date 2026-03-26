@@ -249,13 +249,36 @@ def analyze_frames_mlx(frames: list[dict], prompt: str, model: str = "lmstudio-c
     return results
 
 
+_qwen35_patched = False
+
+def _patch_qwen35_processor():
+    """Patch Qwen3.5-VL fast image processor to work with mlx-vlm."""
+    global _qwen35_patched
+    if _qwen35_patched:
+        return
+    try:
+        import transformers.models.qwen2_vl.image_processing_qwen2_vl_fast as fm
+        if hasattr(fm, 'Qwen2VLImageProcessorFast'):
+            orig = fm.Qwen2VLImageProcessorFast.preprocess
+            def patched(self, images=None, videos=None, **kw):
+                kw['return_tensors'] = 'pt'
+                return orig(self, images=images, videos=videos, **kw)
+            fm.Qwen2VLImageProcessorFast.preprocess = patched
+            _qwen35_patched = True
+    except ImportError:
+        pass
+
+
 def analyze_frames(frames: list[dict], prompt: str, model: str = "qwen3-vl:4b", batch_size: int = 4, audio_segments: list[dict] = None, engine: str = "ollama") -> list[dict]:
     """Route to appropriate backend based on engine flag."""
     if engine == "fast":
         fast_model = model if "/" in model else "mlx-community/Qwen2-VL-2B-Instruct-4bit"
+        # Patch for Qwen3.5 fast image processor compatibility
+        _patch_qwen35_processor()
         return analyze_frames_mlx(frames, prompt, model=fast_model, batch_size=batch_size, audio_segments=audio_segments)
     elif engine == "mlx":
-        mlx_model = model if "/" in model else "lmstudio-community/Qwen3-VL-4B-Instruct-MLX-4bit"
+        mlx_model = model if "/" in model else "dealignai/Qwen3.5-VL-4B-4bit-MLX-CRACK"
+        _patch_qwen35_processor()
         return analyze_frames_mlx(frames, prompt, model=mlx_model, batch_size=batch_size, audio_segments=audio_segments)
     else:
         ollama_model = model.replace("ollama:", "") if model.startswith("ollama:") else model
