@@ -266,7 +266,7 @@ def analyze_frames(frames: list[dict], prompt: str, model: str = "qwen3-vl:4b", 
 # AutoGaze frame filtering — pre-filter with 3M param patch selector
 # ---------------------------------------------------------------------------
 
-def autogaze_filter_frames(frames: list[dict], similarity_threshold: float = 0.6, min_patches: int = 3, task_loss: float = 0.7, gaze_batch: int = 16) -> tuple[list[dict], dict]:
+def autogaze_filter_frames(frames: list[dict], similarity_threshold: float = 0.6, min_patches: int = 3, task_loss: float = 0.7, gaze_batch: int = 16, max_gap_sec: float = 5.0) -> tuple[list[dict], dict]:
     """Use AutoGaze to select informative + novel frames, skipping static/redundant ones.
 
     Returns:
@@ -351,11 +351,23 @@ def autogaze_filter_frames(frames: list[dict], similarity_threshold: float = 0.6
     gaze_fps = total / gaze_time
 
     # Frame selection: keep frames that are informative AND different from previous
+    # Temporal guarantee: never skip more than max_gap_sec without a keyframe
     selected = []
     prev_patches = frozenset()
+    last_kept_ts = -max_gap_sec  # ensure first frame is always eligible
     for i, frame in enumerate(frames):
         n_patches = patch_counts[i]
         curr_patches = patch_sets[i]
+        ts = frame.get("timestamp", i)
+        gap = ts - last_kept_ts
+
+        # Temporal guarantee: if we haven't kept a frame in max_gap_sec, force-keep
+        # this one (pick the one with most patches in the gap)
+        if gap >= max_gap_sec:
+            selected.append(frame)
+            prev_patches = curr_patches
+            last_kept_ts = ts
+            continue
 
         # Skip frames with too few informative patches
         if n_patches < min_patches:
@@ -371,10 +383,9 @@ def autogaze_filter_frames(frames: list[dict], similarity_threshold: float = 0.6
 
         selected.append(frame)
         prev_patches = curr_patches
+        last_kept_ts = ts
 
-    # Always include first and last frame
-    if frames and (not selected or selected[0] != frames[0]):
-        selected.insert(0, frames[0])
+    # Always include last frame
     if frames and len(frames) > 1 and (not selected or selected[-1] != frames[-1]):
         selected.append(frames[-1])
 
@@ -506,6 +517,8 @@ def main():
                         help="AutoGaze Jaccard similarity threshold for dedup (0-1, lower=more aggressive, default: 0.4)")
     parser.add_argument("--gaze-min-patches", type=int, default=3,
                         help="Min informative patches to keep a frame (default: 3)")
+    parser.add_argument("--gaze-max-gap", type=float, default=5.0,
+                        help="Max seconds between keyframes — temporal guarantee (default: 5.0)")
     parser.add_argument("--budget", type=float, default=None,
                         help="Target processing time as multiplier of video duration (e.g., 1.0=realtime, 2.0=2x slower). "
                              "AutoGaze will select only the top N most novel frames to fit the budget.")
@@ -577,6 +590,7 @@ def main():
             frames,
             similarity_threshold=args.gaze_similarity,
             min_patches=args.gaze_min_patches,
+            max_gap_sec=args.gaze_max_gap,
         )
         print(f"  Selected {gaze_stats['selected_frames']}/{gaze_stats['total_frames']} frames "
               f"({gaze_stats['reduction_pct']:.0f}% reduction)")
