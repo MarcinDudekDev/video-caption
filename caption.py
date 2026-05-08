@@ -56,27 +56,35 @@ def extract_audio(video_path: str, out_path: str) -> str:
 # Audio transcription (mlx-whisper)
 # ---------------------------------------------------------------------------
 
-def transcribe_audio(audio_path: str, model: str = "mlx-community/whisper-large-v3-turbo") -> list[dict]:
-    """Transcribe audio and return timestamped segments."""
-    import mlx_whisper
+def transcribe_audio(audio_path: str, model: str = "base") -> list[dict]:
+    """Transcribe audio and return timestamped segments (uses faster-whisper on Windows)."""
+    from faster_whisper import WhisperModel
 
-    print(f"  Transcribing audio with {model}...")
+    # Map mlx-community HF repo names to faster-whisper model size names
+    _size_map = {
+        "mlx-community/whisper-large-v3-turbo": "large-v3",
+        "mlx-community/whisper-large-v3": "large-v3",
+        "mlx-community/whisper-medium": "medium",
+        "mlx-community/whisper-small": "small",
+        "mlx-community/whisper-base": "base",
+        "mlx-community/whisper-tiny": "tiny",
+    }
+    model_size = _size_map.get(model, model)
+
+    print(f"  Transcribing audio with faster-whisper ({model_size})...")
     t0 = time.time()
-    result = mlx_whisper.transcribe(
-        audio_path,
-        path_or_hf_repo=model,
-        word_timestamps=True,
-    )
+    wm = WhisperModel(model_size, device="cpu", compute_type="int8")
+    segments_iter, _ = wm.transcribe(audio_path, word_timestamps=True)
     elapsed = time.time() - t0
     print(f"  Audio done in {elapsed:.1f}s")
 
     segments = []
-    for seg in result.get("segments", []):
+    for seg in segments_iter:
         segments.append({
-            "start": seg["start"],
-            "end": seg["end"],
-            "text": seg["text"].strip(),
-            "words": seg.get("words", []),
+            "start": seg.start,
+            "end": seg.end,
+            "text": seg.text.strip(),
+            "words": [{"word": w.word, "start": w.start, "end": w.end} for w in (seg.words or [])],
         })
     return segments
 
@@ -356,8 +364,8 @@ def main():
     parser.add_argument("--batch", type=int, default=4, help="Frames per vision batch (default: 4)")
     parser.add_argument("--vision-model", default="qwen3-vl:4b",
                         help="Vision model (Ollama name or HF repo)")
-    parser.add_argument("--whisper-model", default="mlx-community/whisper-large-v3-turbo",
-                        help="Whisper model HF repo")
+    parser.add_argument("--whisper-model", default="base",
+                        help="Whisper model size (tiny/base/small/medium/large-v3) or mlx-community HF repo name")
     parser.add_argument("--prompt", default="Describe this screenshot. For each section visible, list: the heading, all options/items shown, and any numbers or values displayed.",
                         help="Vision model prompt")
     parser.add_argument("--output", default=None, help="Output JSON path (default: <video>.captions.json)")
