@@ -530,7 +530,7 @@ def main():
     parser.add_argument("--skip-audio", action="store_true", help="Skip audio transcription")
     parser.add_argument("--skip-vision", action="store_true", help="Skip vision analysis")
     parser.add_argument("--engine", choices=["ollama", "mlx", "fast"], default="mlx",
-                        help="Inference engine: mlx=Qwen3-VL-4B (~8s/frame, most detailed), "
+                        help="Inference engine: mlx=Qwen3.5-VL-4B (~8s/frame, most detailed), "
                              "fast=Qwen2-VL-2B (~5s/frame, good quality), ollama=Ollama API")
     parser.add_argument("--autogaze", action="store_true", default=True,
                         help="Use AutoGaze to pre-filter frames (default: on)")
@@ -553,7 +553,7 @@ def main():
     # Handle URLs: download with yt-dlp
     video_input = args.video
     if video_input.startswith("http://") or video_input.startswith("https://"):
-        print(f"Downloading video from URL...")
+        print("Downloading video from URL...")
         dl_dir = os.path.join(tempfile.gettempdir(), "video-caption-dl")
         os.makedirs(dl_dir, exist_ok=True)
         cmd = [
@@ -582,7 +582,7 @@ def main():
 
     os.makedirs(work_dir, exist_ok=True)
 
-    print(f"Video Caption Pipeline")
+    print("Video Caption Pipeline")
     print(f"  Video: {video_path}")
     print(f"  Work dir: {work_dir}")
     print()
@@ -625,7 +625,7 @@ def main():
         if args.budget and dur > 0:
             budget_sec = dur * args.budget
             vlm_budget = budget_sec - gaze_stats['gaze_time_sec']
-            vlm_per_frame = 5 if args.engine == "fast" else 8  # Qwen2-VL-2B ~5s, Qwen3-VL-4B ~8s
+            vlm_per_frame = 5 if args.engine == "fast" else 8  # Qwen2-VL-2B ~5s, Qwen3.5-VL-4B ~8s
             max_vlm_frames = max(2, int(vlm_budget / vlm_per_frame))
             if len(frames) > max_vlm_frames:
                 # Evenly space from the selected frames
